@@ -7,7 +7,7 @@ from flask import (
 )
 
 from .db import enqueue_recalc, get_db, write_lock
-from .logic import compute_snapshot_hash, judge_valid_sniff_ids
+from .logic import apply_sniff_change, compute_snapshot_hash
 
 bp = Blueprint("main", __name__)
 
@@ -102,16 +102,9 @@ def build_page_context(conn):
         "ORDER BY s.round_id, s.judge, s.sniff_minute, s.id"
     ).fetchall()
 
-    # 为每条试闻记录标注当前数据下的有效/作废状态
-    valid_sets = {}
-
-    def is_valid(sniff):
-        key = (sniff["round_id"], sniff["judge"])
-        if key not in valid_sets:
-            valid_sets[key] = judge_valid_sniff_ids(conn, *key)
-        return sniff["id"] in valid_sets[key]
-
-    sniff_rows = [dict(s, valid=is_valid(s)) for s in sniffs]
+    # 有效/作废标记直接读试闻表的持久化 valid 列——与成对比较取分同源，
+    # 保存记录时已增量重判，这里无需再算
+    sniff_rows = [dict(s) for s in sniffs]
     return {
         "samples": samples,
         "rounds": rounds,
@@ -205,12 +198,18 @@ def create_sniff():
     try:
         data = _parse_sniff_form(request.form)
         with write_lock:
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO sniff (round_id, judge, sample_id, sniff_minute, score) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (data["round_id"], data["judge"], data["sample_id"],
                  data["sniff_minute"], data["score"]),
             )
+            new_row = conn.execute(
+                "SELECT * FROM sniff WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+            # 同一事务内增量重判受影响记录，再撤下旧比较并排队重算；
+            # 任何一步失败整体回滚，原标记和比较照旧
+            apply_sniff_change(conn, old=None, new=new_row)
             enqueue_recalc(conn)
             conn.commit()
         flash("试闻记录已保存，旧结果已撤下并排队重算", "ok")
@@ -228,14 +227,22 @@ def edit_sniff(sniff_id):
     try:
         data = _parse_sniff_form(request.form, require_round=False)
         with write_lock:
-            cur = conn.execute(
+            old_row = conn.execute(
+                "SELECT * FROM sniff WHERE id = ?", (sniff_id,)
+            ).fetchone()
+            if old_row is None:
+                raise ValueError("记录不存在或已被删除")
+            conn.execute(
                 "UPDATE sniff SET judge=?, sample_id=?, sniff_minute=?, score=? "
                 "WHERE id=?",
                 (data["judge"], data["sample_id"], data["sniff_minute"],
                  data["score"], sniff_id),
             )
-            if cur.rowcount == 0:
-                raise ValueError("记录不存在或已被删除")
+            new_row = conn.execute(
+                "SELECT * FROM sniff WHERE id = ?", (sniff_id,)
+            ).fetchone()
+            # 原先与现在的余味波及记录都重判；换了试闻人时两人都更新
+            apply_sniff_change(conn, old=old_row, new=new_row)
             enqueue_recalc(conn)
             conn.commit()
         flash("记录已更正，旧结果已撤下并排队重算", "ok")
@@ -251,10 +258,15 @@ def edit_sniff(sniff_id):
 def delete_sniff(sniff_id):
     conn = get_db()
     with write_lock:
-        cur = conn.execute("DELETE FROM sniff WHERE id=?", (sniff_id,))
-        if cur.rowcount == 0:
+        old_row = conn.execute(
+            "SELECT * FROM sniff WHERE id = ?", (sniff_id,)
+        ).fetchone()
+        if old_row is None:
             flash("删除失败：记录不存在", "err")
         else:
+            conn.execute("DELETE FROM sniff WHERE id=?", (sniff_id,))
+            # 重判被删除记录原先余味波及的同轮同人记录
+            apply_sniff_change(conn, old=old_row, new=None)
             enqueue_recalc(conn)
             flash("记录已删除，旧结果已撤下并排队重算", "ok")
         conn.commit()

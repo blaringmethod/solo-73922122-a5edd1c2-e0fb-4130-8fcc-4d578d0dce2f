@@ -45,11 +45,42 @@ def open_conn(db_path):
 
 def init_db(db_path):
     conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
     try:
         conn.executescript(SCHEMA_SQL)
         conn.commit()
+        if _migrate(conn):
+            # 旧库首次启动：全量整理——重判所有记录的有效标记，
+            # 并同步重算全部比较结果，整理完成后再开始服务。
+            from .logic import full_revalidate_all, run_recalc
+
+            with conn:
+                full_revalidate_all(conn)
+                enqueue_recalc(conn, force=True)
+            job = conn.execute(
+                "SELECT id FROM recalc_job WHERE status='PENDING' "
+                "ORDER BY id LIMIT 1"
+            ).fetchone()
+            if job is not None:
+                run_recalc(conn, job["id"])
     finally:
         conn.close()
+
+
+def _migrate(conn):
+    """老库结构升级。返回 True 表示发生了迁移（需要全量整理）。"""
+    cols = [
+        r["name"]
+        for r in conn.execute("PRAGMA table_info(sniff)").fetchall()
+    ]
+    if "valid" in cols:
+        return False
+    # 旧库补有效标记列（默认先全部标有效，随后全量重判纠正）
+    conn.execute(
+        "ALTER TABLE sniff ADD COLUMN valid INTEGER NOT NULL DEFAULT 1"
+    )
+    conn.commit()
+    return True
 
 
 def enqueue_recalc(conn, force=False):

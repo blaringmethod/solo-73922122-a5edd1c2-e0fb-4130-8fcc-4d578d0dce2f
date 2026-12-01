@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS sniff (
     sample_id INTEGER NOT NULL REFERENCES sample(id),
     sniff_minute INTEGER NOT NULL CHECK (sniff_minute >= 0),
     score INTEGER NOT NULL CHECK (score BETWEEN 0 AND 100),
+    -- 有效标记：1=有效 0=作废（余味未散）。持久化保存，
+    -- 试闻表页面标记与成对比较取分都以此列为准，保证两者一致。
+    -- 记录保存时增量重判维护；旧库首次启动时全量整理。
+    valid INTEGER NOT NULL DEFAULT 1 CHECK (valid IN (0, 1)),
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (round_id, judge, sniff_minute)
 );

@@ -5,7 +5,8 @@
   PYTHONPATH=/tmp/pylibs RECALC_DELAY=3 python3 tests/e2e_test.py  # 重算耗时模式
 
 覆盖：样品/轮次/试闻录入、串味作废、同人同分钟唯一约束、迟补改变比较结果、
-更正/删除撤下旧结果、重算期间继续记分、只显示与当前记录一致的比较。
+更正/删除撤下旧结果、移走干扰样后作废分恢复、更正后回退到更早有效分、
+保存被退回时标记与比较照旧、重算期间继续记分、只显示与当前记录一致的比较。
 """
 import json
 import os
@@ -76,6 +77,15 @@ def first_round_result(client):
     data = json.loads(get(client, "/api/status"))
     assert data["state"] == "ready", f"期望 ready，实际 {data['state']}"
     return data["results"][0]
+
+
+def round_result(client, round_id):
+    data = json.loads(get(client, "/api/status"))
+    assert data["state"] == "ready", f"期望 ready，实际 {data['state']}"
+    for r in data["results"]:
+        if r["round_id"] == round_id:
+            return r
+    raise AssertionError(f"轮次 {round_id} 没有结果：{data['results']}")
 
 
 def main():
@@ -205,8 +215,71 @@ def main():
         check("删除后均值恢复 -16.00", abs(res["mean_diff"] + 16.0) < 1e-9,
               f"实际 {res['mean_diff']}")
 
+        print("== 场景9：移走一笔干扰样，被作废的分数恢复 ==")
+        # 第3轮隔离验证：孙八 Disturb@0 → Aurora@1 被余味作废；Boreal@12 有效
+        post(client, "/rounds", {"name": "第3轮", "sample_a_id": 1, "sample_b_id": 2})
+        post(client, "/sniffs", {"round_id": 3, "judge": "孙八",
+                               "sample_id": 3, "sniff_minute": 0, "score": 10})
+        post(client, "/sniffs", {"round_id": 3, "judge": "孙八",
+                               "sample_id": 1, "sniff_minute": 1, "score": 70})
+        post(client, "/sniffs", {"round_id": 3, "judge": "孙八",
+                               "sample_id": 2, "sniff_minute": 12, "score": 60})
+        wait_state(client, {"ready"})
+        check("干扰样致 Aurora 分作废（库内标记）",
+              valid_flag(db_path, "孙八", 1, 1) == 0)
+        check("A 无有效分 → 孙八不参加比较",
+              round_result(client, 3)["judge_count"] == 0)
+        # 移走这笔干扰样 → Aurora@1 恢复有效，孙八可比：70-60=+10
+        disturb_id = conn_id(db_path, "孙八", 3)
+        post(client, f"/sniffs/{disturb_id}/delete", {})
+        wait_state(client, {"ready"})
+        check("移走干扰样后 Aurora@1 恢复有效",
+              valid_flag(db_path, "孙八", 1, 1) == 1)
+        res3 = round_result(client, 3)
+        check("孙八参加比较", res3["judge_count"] == 1, str(res3))
+        check("均值=+10.00", abs(res3["mean_diff"] - 10.0) < 1e-9,
+              f"实际 {res3['mean_diff']}")
+
+        print("== 场景10：改一笔试闻，回退到更早有效分 ==")
+        # 孙八再闻 Aurora@20=90（有效）→ 最近有效分变 90，均值 +30
+        post(client, "/sniffs", {"round_id": 3, "judge": "孙八",
+                               "sample_id": 1, "sniff_minute": 20, "score": 90})
+        wait_state(client, {"ready"})
+        res3 = round_result(client, 3)
+        check("新最近有效分生效（均值 +30.00）",
+              abs(res3["mean_diff"] - 30.0) < 1e-9, f"实际 {res3['mean_diff']}")
+        # 把这笔更正到 t=13：落入 Boreal@12 余味窗口 [12,17) → 作废
+        # → 比较直接回退到更早的有效分 Aurora@1=70，不逐笔倒查
+        a20_id = conn_id(db_path, "孙八", 1)  # 孙八最近一笔 Aurora
+        post(client, f"/sniffs/{a20_id}/edit",
+             {"judge": "孙八", "sample_id": 1, "sniff_minute": 13, "score": 90})
+        wait_state(client, {"ready"})
+        check("更正后该笔作废", valid_flag(db_path, "孙八", 1, 13) == 0)
+        check("更早有效分仍有效", valid_flag(db_path, "孙八", 1, 1) == 1)
+        res3 = round_result(client, 3)
+        check("回退到更早有效分（均值回到 +10.00）",
+              abs(res3["mean_diff"] - 10.0) < 1e-9, f"实际 {res3['mean_diff']}")
+        check("取分与标记一致（score_a=70）",
+              res3["judges"]["孙八"]["score_a"] == 70, str(res3))
+
+        print("== 场景11：保存被退回，原标记和比较照旧 ==")
+        n_before = sniff_count(db_path)
+        status, body = post(client, "/sniffs",
+                            {"round_id": 3, "judge": "孙八", "sample_id": 2,
+                             "sniff_minute": 1, "score": 55})  # 与 Aurora@1 同分钟
+        check("被拒后记录数不变", sniff_count(db_path) == n_before)
+        data = json.loads(get(client, "/api/status"))
+        check("被拒后状态仍 ready（未触发重算）", data["state"] == "ready",
+              str(data["state"]))
+        res3 = [r for r in data["results"] if r["round_id"] == 3]
+        check("被拒后旧比较照旧（均值仍 +10.00）",
+              len(res3) == 1 and abs(res3[0]["mean_diff"] - 10.0) < 1e-9,
+              str(res3))
+        check("被拒后原标记照旧（Aurora@1 仍有效）",
+              valid_flag(db_path, "孙八", 1, 1) == 1)
+
         if DELAY > 0:
-            print("== 场景9：重算期间仍可记分，只显示一致结果 ==")
+            print("== 场景12：重算期间仍可记分，只显示一致结果 ==")
             t0 = time.time()
             post(client, "/sniffs", {"round_id": 1, "judge": "钱七",
                                    "sample_id": 1, "sniff_minute": 0, "score": 77})
@@ -264,6 +337,16 @@ def conn_id(db_path, judge, sample_id):
         (judge, sample_id)).fetchone()
     conn.close()
     return row[0]
+
+
+def valid_flag(db_path, judge, sample_id, minute):
+    """直查库内持久化的有效标记（与页面标记、比较取分同源）。"""
+    conn = sqlite3.connect(db_path)
+    row = conn.execute(
+        "SELECT valid FROM sniff WHERE judge=? AND sample_id=? AND sniff_minute=?",
+        (judge, sample_id, minute)).fetchone()
+    conn.close()
+    return row[0] if row else None
 
 
 if __name__ == "__main__":
