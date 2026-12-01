@@ -1,0 +1,17 @@
+services:
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在挂载卷里持久化
+      PERFUME_DB: /data/perfume.db
+      SECRET_KEY: change-me-in-production
+      # 重算模拟耗时（秒），便于观察“重算期间仍可记分”；生产可设为 0
+      RECALC_DELAY: "3"
+    volumes:
+      - perfume-data:/data
+    restart: unless-stopped
+
+volumes:
+  perfume-data:

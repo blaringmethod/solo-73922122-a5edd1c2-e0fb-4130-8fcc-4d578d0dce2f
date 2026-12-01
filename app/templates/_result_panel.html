@@ -1,0 +1,40 @@
+{# 比较结果局部视图：只展示与当前记录快照一致的结果 #}
+{% set st = status %}
+{% if st.state == 'recalculating' or st.state == 'stale' %}
+  <div class="notice pending">
+    重算进行中：已撤下旧结果。期间仍可继续记分，重算完成后只显示与当前记录一致的比较。
+  </div>
+{% elif st.state == 'failed' %}
+  <div class="notice err">最近一次重算失败：{{ st.job.error or '未知错误' }}（可点“手动重算”重试）</div>
+{% elif st.results | length == 0 %}
+  <div class="notice empty">暂无可显示的比较结果。</div>
+{% else %}
+  {% for r in st.results %}
+  <div class="round-result">
+    <h3>轮次「{{ r.round_name }}」：{{ r.sample_a }} vs {{ r.sample_b }}</h3>
+    {% if r.judge_count == 0 %}
+      <p class="notice empty">无人可比：没有试闻人对两款香样都打出有效分（串味作废的分数已排除）。</p>
+    {% else %}
+      <p class="mean">分差均值（{{ r.sample_a }} − {{ r.sample_b }}）：
+        <strong>{{ '%0.2f' | format(r.mean_diff) }}</strong>
+        （{{ r.judge_count }} 人参与比较）</p>
+      <table>
+        <thead>
+          <tr><th>试闻人</th><th>{{ r.sample_a }} 最近有效分</th>
+            <th>{{ r.sample_b }} 最近有效分</th><th>分差(A−B)</th></tr>
+        </thead>
+        <tbody>
+        {% for judge, d in r.judges | dictsort %}
+          <tr>
+            <td>{{ judge }}</td>
+            <td>{{ d.score_a }}</td><td>{{ d.score_b }}</td>
+            <td class="{% if d.diff > 0 %}pos{% elif d.diff < 0 %}neg{% endif %}">
+              {{ '%+d' | format(d.diff) }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% endif %}

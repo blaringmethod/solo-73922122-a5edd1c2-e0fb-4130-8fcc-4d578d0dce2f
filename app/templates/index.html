@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>调香工作室 · 评香比较</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>调香工作室 · 评香比较</h1>
+  <p class="subtitle">串味分数自动排除 · 两款香样有效分均值比较</p>
+</header>
+
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <section class="flashes">
+        {% for category, message in messages %}
+          <div class="flash {{ category }}">{{ message }}</div>
+        {% endfor %}
+      </section>
+    {% endif %}
+  {% endwith %}
+
+  <!-- 比较结果 -->
+  <section class="card" id="result-card">
+    <h2>比较结果 <button class="btn small" id="recalc-btn"
+      formaction="{{ url_for('main.trigger_recalc') }}"
+      onclick="manualRecalc(event)">手动重算</button></h2>
+    <div id="result-panel">
+      {% include "_result_panel.html" %}
+    </div>
+  </section>
+
+  <div class="grid">
+    <!-- 样品登记 -->
+    <section class="card">
+      <h2>香样 / 干扰样登记</h2>
+      <form method="post" action="{{ url_for('main.create_sample') }}" class="form">
+        <label>名称 <input name="name" required></label>
+        <label>散味时长（分钟）
+          <input name="dissipation_minutes" type="number" min="0" required></label>
+        <label class="check"><input type="checkbox" name="is_distractor">
+          这是干扰样（不计入比较）</label>
+        <button class="btn" type="submit">登记样品</button>
+      </form>
+      <table>
+        <thead><tr><th>ID</th><th>名称</th><th>散味(分)</th><th>类型</th></tr></thead>
+        <tbody>
+        {% for s in samples %}
+          <tr>
+            <td>{{ s.id }}</td><td>{{ s.name }}</td>
+            <td>{{ s.dissipation_minutes }}</td>
+            <td>{% if s.is_distractor %}<span class="tag distractor">干扰样</span>
+              {% else %}<span class="tag perfume">香样</span>{% endif %}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="4" class="empty">暂无样品</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 轮次 -->
+    <section class="card">
+      <h2>新建比较轮次</h2>
+      <form method="post" action="{{ url_for('main.create_round') }}" class="form">
+        <label>轮次名称 <input name="name" required placeholder="如：第1轮"></label>
+        <label>香样 A
+          <select name="sample_a_id" required>
+            <option value="">请选择</option>
+            {% for s in samples if not s.is_distractor %}
+              <option value="{{ s.id }}">{{ s.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>香样 B
+          <select name="sample_b_id" required>
+            <option value="">请选择</option>
+            {% for s in samples if not s.is_distractor %}
+              <option value="{{ s.id }}">{{ s.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <button class="btn" type="submit"
+          {% if samples | selectattr('is_distractor', 'equalto', 0) | list | length < 2 %}
+          disabled title="至少需要两款非干扰香样"{% endif %}>创建轮次</button>
+      </form>
+      <table>
+        <thead><tr><th>ID</th><th>轮次</th><th>香样 A</th><th>香样 B</th></tr></thead>
+        <tbody>
+        {% for r in rounds %}
+          <tr><td>{{ r.id }}</td><td>{{ r.name }}</td>
+            <td>{{ r.sample_a_name }}</td><td>{{ r.sample_b_name }}</td></tr>
+        {% else %}
+          <tr><td colspan="4" class="empty">暂无轮次</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </section>
+  </div>
+
+  <!-- 试闻记录 -->
+  <section class="card">
+    <h2>试闻记录（同一人同一轮同一分钟只记一笔）</h2>
+    <form method="post" action="{{ url_for('main.create_sniff') }}" class="form inline">
+      <label>轮次
+        <select name="round_id" required>
+          <option value="">请选择</option>
+          {% for r in rounds %}
+            <option value="{{ r.id }}">{{ r.name }}（{{ r.sample_a_name }} vs {{ r.sample_b_name }}）</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>试闻人 <input name="judge" required></label>
+      <label>样品
+        <select name="sample_id" required>
+          <option value="">请选择</option>
+          {% for s in samples %}
+            <option value="{{ s.id }}">{{ s.name }}{% if s.is_distractor %}（干扰样）{% endif %}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>试闻分钟 <input name="sniff_minute" type="number" min="0" required></label>
+      <label>分数(0-100) <input name="score" type="number" min="0" max="100" required></label>
+      <button class="btn" type="submit" {% if not rounds or not samples %}disabled{% endif %}>保存记录</button>
+    </form>
+
+    <table>
+      <thead>
+        <tr><th>ID</th><th>轮次</th><th>试闻人</th><th>样品</th><th>分钟</th>
+          <th>分数</th><th>状态</th><th colspan="2">更正 / 删除</th></tr>
+      </thead>
+      <tbody>
+      {% for s in sniffs %}
+        <tr class="{% if s.valid %}valid{% else %}void{% endif %}">
+          <td>{{ s.id }}</td><td>{{ s.round_name }}</td><td>{{ s.judge }}</td>
+          <td>{{ s.sample_name }}{% if s.is_distractor %} <span class="tag distractor">干扰</span>{% endif %}</td>
+          <td>{{ s.sniff_minute }}</td><td>{{ s.score }}</td>
+          <td>
+            {% if s.valid %}<span class="tag valid">有效</span>
+            {% else %}<span class="tag void">作废·余味未散</span>{% endif %}
+          </td>
+          <td colspan="2">
+            <details class="edit">
+              <summary>更正</summary>
+              <form method="post" action="{{ url_for('main.edit_sniff', sniff_id=s.id) }}"
+                    class="form inline small">
+                <label>试闻人 <input name="judge" value="{{ s.judge }}" required></label>
+                <label>样品
+                  <select name="sample_id" required>
+                    {% for smp in samples %}
+                      <option value="{{ smp.id }}" {% if smp.id == s.sample_id %}selected{% endif %}>
+                        {{ smp.name }}{% if smp.is_distractor %}（干扰样）{% endif %}</option>
+                    {% endfor %}
+                  </select>
+                </label>
+                <label>分钟 <input name="sniff_minute" type="number" min="0"
+                                   value="{{ s.sniff_minute }}" required></label>
+                <label>分数 <input name="score" type="number" min="0" max="100"
+                                   value="{{ s.score }}" required></label>
+                <button class="btn small" type="submit">保存更正</button>
+              </form>
+            </details>
+            <form method="post" action="{{ url_for('main.delete_sniff', sniff_id=s.id) }}"
+                  class="inline-del" onsubmit="return confirm('确认删除该记录？');">
+              <button class="btn small danger" type="submit">删除</button>
+            </form>
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="9" class="empty">暂无试闻记录</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="hint">作废规则：闻当前样品时，若此前闻过的<b>其他样品</b>余味还没散净
+      （当前分钟 &lt; 早前分钟 + 该样品散味时长），这笔分数作废；作废记录本身仍会留下余味。</p>
+  </section>
+</main>
+
+<script>
+const STATUS_URL = {{ url_for('main.api_status') | tojson }};
+const RECALC_URL = {{ url_for('main.trigger_recalc') | tojson }};
+
+async function refreshPanel() {
+  try {
+    const resp = await fetch(STATUS_URL, {headers: {'Accept': 'application/json'}});
+    const data = await resp.json();
+    const panel = document.getElementById('result-panel');
+    if (panel.dataset.state !== data.state || panel.dataset.hash !== data.current_hash) {
+      const r = await fetch(window.location.href);
+      const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+      const fresh = doc.getElementById('result-panel');
+      panel.innerHTML = fresh.innerHTML;
+      panel.dataset.state = data.state;
+      panel.dataset.hash = data.current_hash;
+    }
+  } catch (e) { /* 轮询失败忽略，下一轮继续 */ }
+}
+setInterval(refreshPanel, 2000);
+
+function manualRecalc(ev) {
+  ev.preventDefault();
+  const form = document.createElement('form');
+  form.method = 'post';
+  form.action = RECALC_URL;
+  document.body.appendChild(form);
+  form.submit();
+}
+</script>
+</body>
+</html>
